@@ -22,6 +22,18 @@ import tempfile
 
 HZ = 48000
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "flow-talking-head" / "config.json"
+RESIDUAL_WARN_MS = 180.0
+MAX_BATCH_SHOTS = 5
+SOFT_MAX_LINE_CHARS = 50
+QUOTE_CHARS_RE = re.compile(r'[“”"\'「」『』]')
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def check(ok, message):
@@ -402,29 +414,94 @@ def _auto_cuts_from_asr(asr_data, lines, total_seconds, speech_islands=None):
     return cuts, spans
 
 
-def render_flow_prompt(info):
-    shots = info["shots"]
+def _sanitize_line_for_flow(line):
+    """Display-layer only: strip inner quotes so Flow sees strictly one outer quote pair."""
+    cleaned = QUOTE_CHARS_RE.sub("", line or "")
+    cleaned = re.sub(r"[，,]{2,}", "，", cleaned)
+    return cleaned.strip()
+
+
+def _validate_gesture_no_quotes(gesture, shot_idx):
+    if gesture and QUOTE_CHARS_RE.search(gesture):
+        raise ValueError(
+            f"第 {shot_idx} 段 gesture 包含引号字符（{gesture}）。"
+            "请去掉动作说明中的所有引号词（改为按时间/节奏描述），避免 Flow 将其误渲染为画面文字或字幕。"
+        )
+
+
+def _check_line_soft_warnings(lines):
+    """Return advisory segmentation warnings (never blocks, never forces fixed seconds)."""
+    warnings = []
+    for idx, line in enumerate(lines, 1):
+        norm_len = len(_norm_text(line))
+        if norm_len > SOFT_MAX_LINE_CHARS:
+            warnings.append(
+                f"段 {idx:02} 共 {norm_len} 字（建议 ≤ {SOFT_MAX_LINE_CHARS} 字）："
+                "若含多段并列列举，建议优先在 0.4s 以上自然换气处拆成两镜，降低模型跳词风险。"
+            )
+        # Detect repeated >=4 CJK-char phrase inside the same shot
+        cjk = "".join(re.findall(r"[\u4e00-\u9fff]", line))
+        found_rep = None
+        for span in range(min(8, len(cjk) // 2), 3, -1):
+            seen = {}
+            for pos in range(0, len(cjk) - span + 1):
+                sub = cjk[pos : pos + span]
+                if sub in seen and pos >= seen[sub] + span:
+                    found_rep = sub
+                    break
+                seen.setdefault(sub, pos)
+            if found_rep:
+                break
+        if found_rep:
+            warnings.append(
+                f"段 {idx:02} 同镜内重复出现短语「{found_rep}」："
+                "视频模型在同镜重复短语处较易自动去重，建议优先在两处之间的自然停顿处拆镜（若有意保留可忽略）。"
+            )
+    return warnings
+
+
+def render_flow_prompt(info, shot_indices=None):
+    all_shots = info["shots"]
+    total_shots = len(all_shots)
+    if shot_indices is not None:
+        wanted = set(shot_indices)
+        shots = [s for s in all_shots if s["index"] in wanted]
+        check(shots, f"未在 plan.json 中找到指定段号：{sorted(wanted)}")
+    else:
+        shots = all_shots
     n = len(shots)
     header = (
         f"请直接生成 {n} 条互相独立的真人口播原片，每条各出一条，统一使用 Omni 1.2 Flash，16:9 横屏，720p。"
         "每一条都明确指定我在这次消息中附加的同一张原始人物照片为唯一的开始帧，使用 Frames to Video，"
-        "只用开始帧，尾帧自由。每条各自从此原图开始，不用上一条生成结果做参考，不加结束帧。无需其他素材和剪辑。\n"
+        "只用开始帧，尾帧自由。每条各自从此原图开始，绝不用上一条或本对话之前生成的任何视频做参考，不加结束帧。无需其他素材和剪辑。\n"
         f"{n} 条都是原图中的同一位讲者，人物长相、发型、服装和环境完全沿用原图。单镜头，摄像机锁定，焦距、构图和白平衡不变。"
-        "讲者看向镜头，像平时跟朋友自然聊天一样说话。手势随重点偶尔出现，自然展开和收回，位于胸口以下。"
-        "每段说完自然收口，保持轻微呼吸，手自然放松。全程干净无字的摄影原片，只有原图的人物与环境，"
-        "不要字幕、图形、贴纸、转场、音乐。单人普通话，发音清楚。按各段时间自然说完整引号内的台词且只说一遍，动作说明和时间不朗读。"
+        "讲者看向镜头，像平时跟朋友自然聊天一样说话；表情随语气自然变化，整体动作幅度小、频率疏，不来回侧歪头。"
+        "手势随重点偶尔出现，自然展开和收回，位于胸口以下。每段说完自然收口，保持轻微呼吸，手自然放松。"
+        "纯实拍无字原片，画面任何区域严禁出现任何文字、字幕、标签、花字或图标，不要转场、音乐。"
+        "单人普通话，发音清楚。每条必须逐字完整、一字不漏地说完各自台词引号里的全部文字且只说一遍，切勿跳过中间列举词或重复结尾词，动作说明和时间不朗读。"
     )
     rows = [header]
-    for s in shots:
-        idx = s["index"]
+    for local_pos, s in enumerate(shots, 1):
+        full_idx = s["index"]
         dur = s["recommended_flow_sec"]
         speak = round(max(1.5, s["until"] - s["start"]), 1)
-        gesture = s.get("gesture") or "普通句以自然眼神和轻微点头为主，在重点词处做一次克制自然的手势后放下。"
-        tail_note = "说完自然收口，最后看镜头停留约半秒。" if idx == n else "说完自然收口并留出轻微呼吸。"
-        rows.append(
-            f"独立视频{idx}，{dur}秒。开头半秒内开始，用约{speak}秒平稳说完。{gesture}{tail_note}"
-            f"台词：“{s['line']}”"
+        gesture = (s.get("gesture") or "").strip()
+        _validate_gesture_no_quotes(gesture, full_idx)
+        if gesture and gesture[-1] not in "。！？.!?":
+            gesture += "。"
+        is_final_shot = full_idx == total_shots
+        tail_note = "说完自然收口，最后看镜头停留约半秒。" if is_final_shot else "说完自然收口并留出轻微呼吸。"
+        safe_line = _sanitize_line_for_flow(s["line"])
+        label = f"独立视频{local_pos}" if shot_indices is None else f"独立视频{local_pos}（原第{full_idx}段）"
+        row = (
+            f"{label}，{dur}秒。开头半秒内开始，用约{speak}秒平稳说完。{gesture}{tail_note}"
+            f"台词：“{safe_line}”"
         )
+        check(
+            row.count("“") == 1 and row.count("”") == 1,
+            f"第 {full_idx} 段生成的提示词引号数量异常（应严格仅保留台词外层一对引号）",
+        )
+        rows.append(row)
     return "\n".join(rows) + "\n"
 
 
@@ -497,16 +574,40 @@ def plan(folder, cuts, use_whisper=False, whisper_model="small", lead=0.0, tail=
     prompt_path = folder / "flow_prompt_draft.txt"
     prompt_path.write_text(render_flow_prompt(plan_data), encoding="utf-8")
     print(f"[OK] 已写入 {folder / 'plan.json'} 与 Flow 提示词草稿 {prompt_path}")
+    for w in _check_line_soft_warnings(lines):
+        print(f"[WARN] {w}")
 
 
-def write_prompt_cmd(folder, out_path=None):
+def write_prompt_cmd(folder, out_path=None, batch_size=MAX_BATCH_SHOTS, shots=None):
     folder = Path(folder).resolve()
     info = json.loads(local(folder, "plan.json").read_text(encoding="utf-8"))
+    check(batch_size >= 1, "batch-size 须为正整数")
+    if shots:
+        text = render_flow_prompt(info, shot_indices=shots)
+        dest = Path(out_path).resolve() if out_path else (folder / "flow_prompt_subset.txt")
+        dest.write_text(text, encoding="utf-8")
+        print(f"[OK] 已生成定向补拍/子集 Flow 指令（{len(shots)} 段）：{dest}")
+        print(text)
+        return
+
     text = render_flow_prompt(info)
     dest = Path(out_path).resolve() if out_path else (folder / "flow_prompt.txt")
     dest.write_text(text, encoding="utf-8")
-    print(f"[OK] 已生成 Flow 拍摄指令：{dest}")
-    print(text)
+    print(f"[OK] 已生成完整 Flow 拍摄指令：{dest}")
+
+    all_indices = [s["index"] for s in info["shots"]]
+    if not out_path and len(all_indices) > batch_size:
+        batches = [all_indices[i : i + batch_size] for i in range(0, len(all_indices), batch_size)]
+        print(
+            f"[INFO] 共 {len(all_indices)} 段，超过单对话上限 {batch_size} 段；"
+            f"已自动拆分 {len(batches)} 个独立批次文件（请每批在同项目新开干净对话并重新附同一张原图）："
+        )
+        for bi, b_idx in enumerate(batches, 1):
+            b_path = folder / f"flow_prompt_batch{bi}.txt"
+            b_path.write_text(render_flow_prompt(info, shot_indices=b_idx), encoding="utf-8")
+            print(f"  - {b_path.name}（第 {b_idx[0]}–{b_idx[-1]} 段，共 {len(b_idx)} 条）")
+    else:
+        print(text)
 
 
 def frames_meta(path, size):
@@ -530,13 +631,61 @@ def frames_meta(path, size):
     return fps, len(times)
 
 
+def _build_identify_sheet(mapped_entries, out_path):
+    """Build a 4-frame-per-clip visual inspection contact sheet from mapped source videos."""
+    if not (_has_module("cv2") and _has_module("numpy")):
+        print("[INFO] 未安装 cv2/numpy，已跳过 identify 抽帧质检拼图（不影响主流程）。")
+        return None
+    import cv2
+    import numpy as np
+
+    rows = []
+    for shot_idx, src_path in mapped_entries:
+        cap = cv2.VideoCapture(str(src_path))
+        if not cap.isOpened():
+            print(f"[WARN] 无法打开 {src_path.name} 进行抽帧质检。")
+            cap.release()
+            continue
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+        if n <= 0:
+            cap.release()
+            continue
+        frames = []
+        for frac in (0.18, 0.45, 0.72, 0.92):
+            fi = min(n - 1, max(0, int(n * frac)))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+            ok, img = cap.read()
+            if not ok or img is None:
+                img = np.zeros((216, 384, 3), dtype=np.uint8)
+                label = f"S{shot_idx:02} f{fi} ERR"
+            else:
+                img = cv2.resize(img, (384, 216), interpolation=cv2.INTER_AREA)
+                label = f"S{shot_idx:02} f{fi} ({fi / fps:.1f}s)"
+            cv2.rectangle(img, (4, 4), (175, 28), (0, 0, 0), -1)
+            cv2.putText(img, label, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+            frames.append(img)
+        cap.release()
+        rows.append(np.hstack(frames))
+
+    if not rows:
+        print("[WARN] 未能生成 identify 抽帧质检拼图（无可用解码帧）。")
+        return None
+    ok = cv2.imwrite(str(out_path), np.vstack(rows), [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok:
+        print(f"[WARN] 写入抽帧质检拼图失败：{out_path}")
+        return None
+    print(f"[OK] 已生成逐段抽帧质检拼图（请一眼核查有无画面杂字、变形或异常）：{out_path}")
+    return str(out_path)
+
+
 def identify(folder, raw_files, model_name="small", apply_copy=False, force=False):
     check(_has_module("faster_whisper"), "identify 需要 faster-whisper")
     folder = Path(folder).resolve()
     info = json.loads(local(folder, "plan.json").read_text(encoding="utf-8"))
     shots = info["shots"]
     paths = [Path(p).resolve() for p in raw_files]
-    check(len(paths) == len(shots), f"传入原片数量({len(paths)})与计划段数({len(shots)})不一致")
+    check(len(paths) == len(shots), f"传入原片数量({len(paths)})与计划段数({len(shots)})不一致（每段请仅传入 1 个已选版本）")
     for p in paths:
         check(p.is_file(), f"找不到原片：{p}")
 
@@ -549,6 +698,7 @@ def identify(folder, raw_files, model_name="small", apply_copy=False, force=Fals
             {
                 "source_path": str(p),
                 "source_name": p.name,
+                "sha256": _file_sha256(p),
                 "fps": str(fps),
                 "frames": count,
                 "duration": round(count / float(fps), 3),
@@ -575,15 +725,20 @@ def identify(folder, raw_files, model_name="small", apply_copy=False, force=Fals
     else:
         import itertools
 
+        check(n <= 8, "未安装 scipy 且段数超过 8，请安装 scipy 后再运行 identify")
         best_perm = max(itertools.permutations(range(n)), key=lambda perm: sum(sim[i][perm[i]] for i in range(n)))
         mapping = {i: best_perm[i] for i in range(n)}
 
     result = {}
     warnings = []
+    mapped_for_sheet = []
     print("=== 自动认领与台词质检 ===")
     for i, s in enumerate(shots):
-        c = clips_data[mapping[i]]
-        score = round(sim[i][mapping[i]], 3)
+        col = mapping[i]
+        c = clips_data[col]
+        score = round(sim[i][col], 3)
+        other_scores = [sim[i][j] for j in range(n) if j != col]
+        second_best = max(other_scores) if other_scores else 0.0
         clip_name = s["clip"]
         clip_dur = c["duration"]
         last_speech = c["islands"][-1][1] if c["islands"] else (
@@ -593,6 +748,8 @@ def identify(folder, raw_files, model_name="small", apply_copy=False, force=Fals
         flags = []
         if score < 0.72:
             flags.append(f"台词相似度偏低({score})，请核对是否错读或漏词")
+        if other_scores and second_best >= score - 0.05:
+            flags.append(f"存在近分候选({second_best:.3f} vs {score:.3f})，若含重复/相近台词请人工复核归属")
         if tail_margin < 0.12:
             flags.append(f"末字距片尾仅 {tail_margin:.2f}s，可能截尾")
         print(
@@ -605,9 +762,11 @@ def identify(folder, raw_files, model_name="small", apply_copy=False, force=Fals
             print(f"    [WARN] {fl}")
             warnings.append(f"段 {i + 1:02}: {fl}")
 
+        mapped_for_sheet.append((i + 1, Path(c["source_path"])))
         result[clip_name] = {
             "shot_index": i + 1,
             "source_name": c["source_name"],
+            "sha256": c["sha256"],
             "similarity": score,
             "fps": c["fps"],
             "frames": c["frames"],
@@ -620,17 +779,21 @@ def identify(folder, raw_files, model_name="small", apply_copy=False, force=Fals
             dst = folder / clip_name
             if dst.exists() and not force:
                 check(
-                    hashlib.sha256(dst.read_bytes()).hexdigest() == hashlib.sha256(Path(c["source_path"]).read_bytes()).hexdigest(),
+                    _file_sha256(dst) == c["sha256"],
                     f"{dst.name} 已存在且内容不同，如需覆盖请加 --force",
                 )
             else:
                 shutil.copy2(c["source_path"], dst)
 
-    write_json(folder / "clips_asr.json", result, overwrite=True)
+    sheet_name = "identify_clips_sheet.jpg" if apply_copy else "identify_preview_sheet.jpg"
+    _build_identify_sheet(mapped_for_sheet, folder / sheet_name)
+
     if apply_copy:
+        write_json(folder / "clips_asr.json", result, overwrite=True)
         print(f"[OK] 已按顺序复制原片到 {folder}（01.mp4..{n:02}.mp4），并保存 clips_asr.json")
     else:
-        print("[INFO] 预览模式未复制文件。核对无误后加 --apply 写入 01.mp4.. 并继续 align。")
+        write_json(folder / "identify_preview.json", result, overwrite=True)
+        print("[INFO] 预览模式未复制文件、未覆写 clips_asr.json（结果已存 identify_preview.json）。核对无误后加 --apply 正式写入。")
 
 
 def _snap_to_island_edge(t, islands, is_start, max_delta=0.16):
@@ -758,18 +921,132 @@ def solve_lsq_segment(left_frame, right_frame, fps, start_sec, stop_sec, anchors
 
     frame_t = np.arange(right_frame - left_frame, dtype=float) / fps_f
     pts_sec = slopes(frame_t) @ z + start_sec
-    residuals_ms = (
-        ((slopes(np.array(xs)) @ z - np.array(ys)) * 1000.0).round().astype(int).tolist()
-        if xs
-        else []
-    )
+    if xs:
+        raw_res_ms = (slopes(np.array(xs)) @ z - np.array(ys)) * 1000.0
+        residuals_ms = raw_res_ms.round().astype(int).tolist()
+        abs_raw = np.abs(raw_res_ms)
+        worst_idx = int(np.argmax(abs_raw))
+        max_abs_ms = float(abs_raw[worst_idx])
+        med_abs_ms = float(np.median(abs_raw))
+        worst_master_sec = round(float(ys[worst_idx] + start_sec), 3)
+        residual_status = "warn" if max_abs_ms > RESIDUAL_WARN_MS else "ok"
+    else:
+        residuals_ms = []
+        max_abs_ms = None
+        med_abs_ms = None
+        worst_master_sec = None
+        residual_status = "unverified"
     speeds = (1.0 / z).tolist()
     return pts_sec, {
         "times": [round(float(v), 4) for v in knots.tolist()],
         "speeds": [round(float(v), 4) for v in speeds],
         "speed_range": [round(float(min(speeds)), 3), round(float(max(speeds)), 3)],
         "speech_offset_ms": residuals_ms,
+        "valid_anchors": len(xs),
+        "max_abs_ms": round(max_abs_ms, 2) if max_abs_ms is not None else None,
+        "max_abs_ms_exact": max_abs_ms,
+        "median_abs_ms": round(med_abs_ms, 2) if med_abs_ms is not None else None,
+        "worst_master_sec": worst_master_sec,
+        "residual_status": residual_status,
     }
+
+
+def _refine_seam_stop_frame(
+    clip_path, first, stop, count, fps_f, c_last_speech, seg_start_eff, seg_end_eff,
+    anchors, base_diag, min_speed, max_speed, is_last_shot=False, audio_sec=0.0, m_last_speech=0.0
+):
+    """Within confirmed post-speech silence, gently prefer a calm open-eyed closed-mouth frame near stop.
+
+    Uses proximity to frame[0] (the clean reference photo) + local inter-frame stability on the
+    center-upper ROI. Never trims spoken speech, never drops valid anchors, never degrades sync > 15ms.
+    """
+    if not (_has_module("cv2") and _has_module("numpy")) or count < 8:
+        return stop, seg_end_eff, base_diag, False
+
+    min_stop = max(first + 4, int(math.ceil((c_last_speech + 0.12) * fps_f)))
+    if anchors:
+        last_anchor_frame = int(math.floor(max(a[0] for a in anchors) * fps_f)) + 2
+        min_stop = max(min_stop, last_anchor_frame)
+    lo = max(min_stop, stop - 4)
+    hi = min(count, stop + 4)
+    if hi - lo < 1:
+        return stop, seg_end_eff, base_diag, False
+
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(str(clip_path))
+    if not cap.isOpened():
+        cap.release()
+        return stop, seg_end_eff, base_diag, False
+
+    ok0, f0 = cap.read()
+    if not ok0 or f0 is None:
+        cap.release()
+        return stop, seg_end_eff, base_diag, False
+
+    h, w = f0.shape[:2]
+    y0, y1 = int(h * 0.08), int(h * 0.56)
+    x0, x1 = int(w * 0.30), int(w * 0.70)
+    ref_roi = cv2.cvtColor(cv2.resize(f0[y0:y1, x0:x1], (160, 160)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    grab_lo = max(0, lo - 2)
+    grab_hi = min(count - 1, hi)
+    rois = {}
+    cap.set(cv2.CAP_PROP_POS_FRAMES, grab_lo)
+    for fi in range(grab_lo, grab_hi + 1):
+        ok, img = cap.read()
+        if not ok or img is None:
+            break
+        rois[fi] = cv2.cvtColor(cv2.resize(img[y0:y1, x0:x1], (160, 160)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    cap.release()
+
+    if (stop - 1) not in rois:
+        return stop, seg_end_eff, base_diag, False
+
+    def score_frame(fi):
+        cur = rois[fi]
+        d_ref = float(np.mean(np.abs(cur - ref_roi)))
+        nbrs = [rois[k] for k in (fi - 1, fi + 1) if k in rois]
+        d_loc = float(np.mean([np.mean(np.abs(cur - nb)) for nb in nbrs])) if nbrs else 0.0
+        return d_ref + 0.5 * d_loc
+
+    base_max_ms = base_diag.get("max_abs_ms_exact")
+    base_valid = base_diag.get("valid_anchors", 0)
+    best = (score_frame(stop - 1), stop, seg_end_eff, base_diag)
+
+    for cand_stop in range(lo, hi + 1):
+        if cand_stop == stop or (cand_stop - 1) not in rois:
+            continue
+        cand_end_eff = seg_end_eff
+        if is_last_shot:
+            tail_in_clip = cand_stop / fps_f - c_last_speech
+            cand_tail = round(max(0.0, tail_in_clip - (audio_sec - m_last_speech)), 3)
+            cand_end_eff = audio_sec + cand_tail
+        dur_target = cand_end_eff - seg_start_eff
+        if dur_target <= 0:
+            continue
+        avg_spd = ((cand_stop - first) / fps_f) / dur_target
+        if not (min_speed <= avg_spd <= max_speed):
+            continue
+        try:
+            _, c_diag = solve_lsq_segment(
+                first, cand_stop, fps_f, seg_start_eff, cand_end_eff, anchors,
+                min_speed=min_speed, max_speed=max_speed,
+            )
+        except ValueError:
+            continue
+        if c_diag.get("valid_anchors", 0) < base_valid:
+            continue
+        c_max_ms = c_diag.get("max_abs_ms_exact")
+        if base_max_ms is not None and c_max_ms is not None and c_max_ms > base_max_ms + 15.0:
+            continue
+        sc = score_frame(cand_stop - 1) + 0.08 * abs(cand_stop - stop)
+        if sc < best[0] - 0.15:
+            best = (sc, cand_stop, cand_end_eff, c_diag)
+
+    changed = best[1] != stop
+    return best[1], best[2], best[3], changed
 
 
 def align(folder, model_name="small", min_speed=0.90, max_speed=1.12, dry_run=False):
@@ -804,19 +1081,26 @@ def align(folder, model_name="small", min_speed=0.90, max_speed=1.12, dry_run=Fa
     tail_sec = float(info.get("tail", 0.0))
 
     print("=== 自动提取音画锚点并求解平滑 VFR 时间映射 ===")
+    residual_alerts = []
     for idx, s in enumerate(shots):
         clip_path = local(folder, s["clip"])
         fps, count = frames_meta(clip_path, (1280, 720))
         fps_f = float(fps)
         clip_dur = count / fps_f
+        clip_sha = _file_sha256(clip_path)
 
         c_entry = clips_asr.get(s["clip"])
-        if not c_entry or "asr" not in c_entry:
-            print(f"  识别 {s['clip']} 原片音频...")
+        cache_ok = bool(c_entry and "asr" in c_entry and c_entry.get("sha256") == clip_sha)
+        if not cache_ok:
+            if c_entry and c_entry.get("sha256") and c_entry.get("sha256") != clip_sha:
+                print(f"  检测到 {s['clip']} 原片已更换，重新识别音频...")
+            else:
+                print(f"  识别 {s['clip']} 原片音频...")
             c_asr = _whisper_transcribe(clip_path, model_name=model_name)
             c_islands = detect_speech_islands(clip_path)
             clips_asr[s["clip"]] = {
                 "shot_index": idx + 1,
+                "sha256": clip_sha,
                 "fps": str(fps),
                 "frames": count,
                 "duration": round(clip_dur, 3),
@@ -909,25 +1193,48 @@ def align(folder, model_name="small", min_speed=0.90, max_speed=1.12, dry_run=Fa
                 add_head = min(short_frames, first)
                 first -= add_head
 
-        # Solve & print diagnostics
+        # Solve initial curve, then gently refine seam end-frame inside safe post-speech silence
         _, diag = solve_lsq_segment(
             first, stop, fps, seg_start_eff, seg_end_eff, anchors, min_speed=min_speed, max_speed=max_speed
         )
-        res = diag["speech_offset_ms"]
-        max_abs = max((abs(v) for v in res), default=0)
-        med_abs = sorted(abs(v) for v in res)[len(res) // 2] if res else 0
+        orig_stop = stop
+        stop, seg_end_eff, diag, seam_refined = _refine_seam_stop_frame(
+            clip_path, first, stop, count, fps_f, c_last_speech, seg_start_eff, seg_end_eff,
+            anchors, diag, min_speed, max_speed,
+            is_last_shot=(idx == len(shots) - 1), audio_sec=audio_sec, m_last_speech=m_last_speech,
+        )
+        if idx == len(shots) - 1 and seam_refined:
+            tail_sec = round(max(0.0, seg_end_eff - audio_sec), 3)
+
+        seam_note = f"（接缝静音帧微调 {orig_stop}->{stop}）" if seam_refined else ""
+        if diag["residual_status"] == "unverified":
+            res_str = "未评估（有效锚点 0 个，须人工核验口型）"
+            residual_alerts.append(f"段 {idx + 1:02} ({s['clip']}): 有效锚点 0 个，音频拟合未评估")
+        else:
+            res_str = f"同期声拟合残差中位/最大 {diag['median_abs_ms']:.0f}/{diag['max_abs_ms']:.1f} ms"
+            if diag["residual_status"] == "warn":
+                residual_alerts.append(
+                    f"段 {idx + 1:02} ({s['clip']}): 最大残差 {diag['max_abs_ms']:.1f} ms > {RESIDUAL_WARN_MS:.0f} ms"
+                    f"（最差处母带 {diag['worst_master_sec']}s，有效锚点 {diag['valid_anchors']} 个）"
+                )
         print(
-            f"  段 {idx + 1:02} ({s['clip']}): 帧 [{first}, {stop})/{count}, "
-            f"锚点 {len(anchors)} 个, 速度区间 {diag['speed_range']}, "
-            f"残差中位/最大 {med_abs}/{max_abs} ms"
+            f"  段 {idx + 1:02} ({s['clip']}): 帧 [{first}, {stop})/{count}{seam_note}, "
+            f"有效锚点 {diag['valid_anchors']}/{len(anchors)} 个, 速度区间 {diag['speed_range']}, {res_str}"
         )
         s["first"] = int(first)
         s["stop"] = int(stop)
         s["anchors_sec"] = [[round(a, 3), round(b, 3)] for a, b in anchors]
 
+    if residual_alerts:
+        print("\n[WARN] 以下段落同期声-母带拟合残差偏大或未评估（请务必先看 720p 预览并按需调锚点/补拍，确认后再进官方 1080p）：")
+        for alert in residual_alerts:
+            print(f"  - {alert}")
+
     write_json(clips_asr_path, clips_asr, overwrite=True)
     info["lead"] = round(lead_sec, 4)
     info["tail"] = round(tail_sec, 4)
+    info["min_speed"] = float(min_speed)
+    info["max_speed"] = float(max_speed)
     info["solver"] = "lsq_linear"
     if not dry_run:
         write_json(folder / "plan.json", info, overwrite=True)
@@ -1003,6 +1310,10 @@ def build_timeline(folder, info, hd, solver="auto"):
     check(len(set(originals)) == len(shots), "原片重复，请检查段号")
     candidates = {p: tiny(p) for p in originals} if hd else {}
 
+    min_speed = float(info.get("min_speed", 0.90))
+    max_speed = float(info.get("max_speed", 1.12))
+    check(0.5 <= min_speed <= 1.0 <= max_speed <= 1.5, f"速度范围配置异常：[{min_speed}, {max_speed}]")
+
     files, trims, pts, cuts, curve = [], [], [], [], []
     total = lead + n_samples + tail
     start_sec = -lead_sec
@@ -1033,11 +1344,14 @@ def build_timeline(folder, info, hd, solver="auto"):
             anchors_sec = list(s.get("anchors_sec") or [])
             if not anchors_sec and s.get("anchors"):
                 anchors_sec = [[fr / float(rate), sec] for fr, sec in s["anchors"]]
-            pts_sec, diag = solve_lsq_segment(left, right, rate, start_sec, end_sec, anchors_sec)
+            pts_sec, diag = solve_lsq_segment(
+                left, right, rate, start_sec, end_sec, anchors_sec, min_speed=min_speed, max_speed=max_speed
+            )
             seg_pts = [round(float(t) * HZ + lead) for t in pts_sec]
             pts.extend(seg_pts)
             curve.append(
                 {
+                    "shot_index": i + 1,
                     "clip": s["clip"],
                     "first": left,
                     "last_inclusive": right - 1,
@@ -1050,8 +1364,9 @@ def build_timeline(folder, info, hd, solver="auto"):
             knots = [(left, t_start)]
             raw_anchors = s.get("anchors") or []
             if not raw_anchors and s.get("anchors_sec"):
-                raw_anchors = [[round(sec * float(rate)), m_sec] for sec, m_sec in s["anchors_sec"]]
-            for frame_idx, second in raw_anchors:
+                raw_anchors = [[round(float(item[0]) * float(rate)), float(item[1])] for item in s["anchors_sec"]]
+            for item in raw_anchors:
+                frame_idx, second = item[0], item[1]
                 check(type(frame_idx) is int and 0 <= second <= audio_sec, "锚点用原片帧号和母带秒数")
                 knots.append((frame_idx, lead + round(second * HZ)))
             knots.append((right, t_end))
@@ -1059,7 +1374,7 @@ def build_timeline(folder, info, hd, solver="auto"):
                 check(b > a and u > t, f"第 {i + 1} 段锚点须在裁切内且依次递增")
                 spd = (b - a) * HZ / float(rate) / (u - t)
                 check(
-                    0.90 - 1e-5 <= spd <= 1.12 + 1e-5,
+                    min_speed - 1e-5 <= spd <= max_speed + 1e-5,
                     f"第 {i + 1} 段帧 {a}–{b} 需要 {spd:.3f} 倍，请复核裁切、停顿或重拍",
                 )
                 offset = len(pts)
@@ -1350,7 +1665,47 @@ def _encode_ffmpeg_normal(files, shots, trims, pts, total, lead, voice_path, wor
     return normal
 
 
-def render(folder, hd, dest, preview=None, speed=None, solver="auto"):
+def _collect_residual_warnings(curve, use_lsq):
+    warnings = []
+    if not use_lsq:
+        return [{"status": "unverified", "reason": "linear 求解模式不计算自动同期声拟合残差，请人工核验口型"}]
+    for c in curve:
+        st = c.get("residual_status")
+        if st == "unverified":
+            warnings.append(
+                {
+                    "shot_index": c["shot_index"],
+                    "clip": c["clip"],
+                    "status": "unverified",
+                    "valid_anchors": 0,
+                    "reason": "有效锚点为 0，音频拟合未评估，须人工复看口型",
+                }
+            )
+        elif st == "warn":
+            warnings.append(
+                {
+                    "shot_index": c["shot_index"],
+                    "clip": c["clip"],
+                    "status": "warn",
+                    "max_abs_ms": c["max_abs_ms"],
+                    "worst_master_sec": c["worst_master_sec"],
+                    "valid_anchors": c["valid_anchors"],
+                    "reason": f"同期声-母带拟合最大残差 {c['max_abs_ms']:.1f} ms 超过 {RESIDUAL_WARN_MS:.0f} ms 阈值",
+                }
+            )
+    return warnings
+
+
+def _hd_overridden_indices(info):
+    raw = info.get("hd_override_shots")
+    if isinstance(raw, dict):
+        return {int(k) for k, v in raw.items() if str(v).strip()}
+    if isinstance(raw, list):
+        return {int(x) for x in raw}
+    return set()
+
+
+def render(folder, hd, dest, preview=None, speed=None, solver="auto", allow_high_residual=False):
     folder = Path(folder).resolve()
     dest = Path(dest).resolve()
     info = json.loads(local(folder, "plan.json").read_text(encoding="utf-8"))
@@ -1359,6 +1714,21 @@ def render(folder, hd, dest, preview=None, speed=None, solver="auto"):
     check(0.5 <= out_speed <= 2.0, "输出倍速须在 0.5–2.0 之间")
 
     use_lsq, files, trims, pts, cuts, total, lead, tail, curve = build_timeline(folder, info, hd, solver=solver)
+    residual_warnings = _collect_residual_warnings(curve, use_lsq)
+
+    if hd and use_lsq and not allow_high_residual:
+        overridden = _hd_overridden_indices(info)
+        unacked = [w for w in residual_warnings if w.get("shot_index") not in overridden]
+        if unacked:
+            desc = "；".join(
+                f"段 {w['shot_index']:02}({w['clip']}: {w['reason']})" for w in unacked
+            )
+            raise ValueError(
+                f"高清成片二次兜底已拦下未确认的高残差/未评估段落：{desc}。"
+                "请先复看 720p 预览并按需调锚点或补拍；若已人工看样确认放行，请在 plan.json 写入 "
+                'hd_override_shots（如 {"7": "已人工核验口型可接受"}）或传 --allow-high-residual。'
+            )
+
     timing = dict(
         hz=HZ,
         solver="lsq_linear" if use_lsq else "linear",
@@ -1398,13 +1768,19 @@ def render(folder, hd, dest, preview=None, speed=None, solver="auto"):
             "speed": out_speed,
             "normal": one,
             "cuts_normal": [round(t / HZ, 3) for t in cuts],
+            "residual_warnings": residual_warnings,
         }
         if curve:
             report["curve_summary"] = [
                 {
+                    "shot_index": c["shot_index"],
                     "clip": c["clip"],
                     "frames": [c["first"], c["last_inclusive"]],
                     "speed_range": c["speed_range"],
+                    "valid_anchors": c["valid_anchors"],
+                    "max_abs_ms": c["max_abs_ms"],
+                    "worst_master_sec": c["worst_master_sec"],
+                    "residual_status": c["residual_status"],
                     "speech_offset_ms": c["speech_offset_ms"],
                 }
                 for c in curve
@@ -1450,6 +1826,10 @@ def render(folder, hd, dest, preview=None, speed=None, solver="auto"):
         work.rename(dest)
 
     print(f"[OK] 输出完成: {dest}")
+    if residual_warnings and use_lsq:
+        print("[WARN] 以下段落存在高同期声拟合残差或未评估（请戴耳机重点复看对应时间段）：")
+        for w in residual_warnings:
+            print(f"  - 段 {w.get('shot_index', '?')}: {w.get('reason')}")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     print("提示：技术检查通过不替代人工观影，请戴耳机复看接缝、手势与口型。")
 
@@ -1534,9 +1914,11 @@ def main():
     p_plan.add_argument("--tail", type=float, default=0.0)
     p_plan.add_argument("--force", action="store_true")
 
-    p_prompt = sub.add_parser("prompt", help="按当前 plan.json 生成可提交给 Flow 的完整拍摄指令")
+    p_prompt = sub.add_parser("prompt", help="按当前 plan.json 生成可提交给 Flow 的完整或分批拍摄指令")
     p_prompt.add_argument("folder", type=Path)
     p_prompt.add_argument("--out", type=Path)
+    p_prompt.add_argument("--batch-size", type=int, default=MAX_BATCH_SHOTS, help="每批对话最多段数（默认 5）")
+    p_prompt.add_argument("--shots", type=int, nargs="+", help="仅生成指定段号的补拍指令（如 --shots 3 5 7）")
 
     p_id = sub.add_parser("identify", help="用 faster-whisper 识别 Flow 原片台词并自动按段排序认领")
     p_id.add_argument("folder", type=Path)
@@ -1559,6 +1941,7 @@ def main():
     p_ren.add_argument("--out", type=Path, required=True)
     p_ren.add_argument("--speed", type=float, default=None, help="加速版倍速（默认取 plan.json 中的 1.2）")
     p_ren.add_argument("--solver", choices=["auto", "lsq", "linear"], default="auto")
+    p_ren.add_argument("--allow-high-residual", action="store_true", help="已人工看样确认放行高残差段落后，允许执行 --hd 渲染")
 
     args = p.parse_args()
     if args.cmd == "doctor":
@@ -1574,7 +1957,7 @@ def main():
         plan(args.folder, args.cuts, use_whisper=args.whisper, whisper_model=args.model,
              lead=args.lead, tail=args.tail, force=args.force)
     elif args.cmd == "prompt":
-        write_prompt_cmd(args.folder, args.out)
+        write_prompt_cmd(args.folder, args.out, batch_size=args.batch_size, shots=args.shots)
     elif args.cmd == "identify":
         doctor(quiet=True)
         identify(args.folder, args.raw_files, model_name=args.model, apply_copy=args.apply, force=args.force)
@@ -1584,7 +1967,10 @@ def main():
               max_speed=args.max_speed, dry_run=args.dry_run)
     elif args.cmd == "render":
         doctor(quiet=True)
-        render(args.folder, args.hd, args.out, preview=args.preview, speed=args.speed, solver=args.solver)
+        render(
+            args.folder, args.hd, args.out, preview=args.preview,
+            speed=args.speed, solver=args.solver, allow_high_residual=args.allow_high_residual,
+        )
 
 
 if __name__ == "__main__":

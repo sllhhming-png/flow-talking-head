@@ -59,13 +59,24 @@ def load_credentials():
     return root, (model_id or DEFAULT_MODEL_ID), api_key
 
 
+DEFAULT_SPEAKING_STYLE = (
+    "像在跟朋友面对面聊天一样自然、清晰、有轻微起伏，语速自然连贯（约每秒5到5.5个汉字），"
+    "相邻短语自然连读，按标点与语义停连，不刻意拉长句间停顿。"
+)
+
+
 def build_prompt(script_text, style_note=""):
-    extra = f"{style_note.strip()}。" if style_note.strip() else ""
+    speaking_style = style_note.strip()
+    if speaking_style:
+        if speaking_style[-1] not in "。！？.!?":
+            speaking_style += "。"
+    else:
+        speaking_style = DEFAULT_SPEAKING_STYLE
     return (
         "录制一段自然口播。全程只有一位讲者，严格采用 @Audio1 的音色和发音习惯。"
-        f"像在跟朋友面对面分享经验一样自然、清晰、有轻微起伏。{extra}"
-        "按标点与语义自然换气和停连，保持同一说话距离。"
-        "英文缩写按字母清晰读出。只有贴近话筒的纯净单人普通话干声，没有背景音乐、没有音效、不加开场白或解释。"
+        f"{speaking_style}"
+        "保持同一说话距离，英文缩写按字母清晰读出。"
+        "只有贴近话筒的纯净单人普通话干声，没有背景音乐、没有音效、不加开场白或解释。"
         "请逐字完整朗读下方正文，只读一遍：\n\n"
         f"{script_text.strip()}"
     )
@@ -120,8 +131,14 @@ def main():
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path = out_path.parent / "seed_audio_receipt.json"
-    if receipt_path.exists():
-        sys.exit(f"检测到已有回执 {receipt_path}，为防重复扣费已停止；如需重生成请新建目录或移走旧回执。")
+    raw_path = out_path.parent / "voice_seed_raw.wav"
+    existing = [p for p in (receipt_path, out_path, raw_path) if p.exists()]
+    if existing:
+        names = ", ".join(str(p) for p in existing)
+        sys.exit(
+            f"检测到已有输出或回执（{names}），为防覆盖已有录音或重复扣费已停止；"
+            "如需重新生成请使用新的工作目录或先手动移走旧文件。"
+        )
 
     ref_wav = subprocess.check_output(
         ["ffmpeg", "-nostdin", "-v", "error", "-i", str(ref_path), "-vn", "-ar", "24000", "-ac", "1", "-f", "wav", "-"]
@@ -161,14 +178,13 @@ def main():
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print("[OK] 已收到回执:", receipt)
 
-    raw_path = out_path.parent / "voice_seed_raw.wav"
     audio_url = data["content"]["audios"][0]["url"]
     fetch_trusted(audio_url, raw_path, httpx)
 
-    # Standardize to 48 kHz PCM s16le WAV
+    # Standardize to 48 kHz PCM s16le WAV (never overwrite existing files)
     subprocess.run(
         [
-            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "ffmpeg", "-nostdin", "-n", "-v", "error",
             "-i", str(raw_path), "-map", "0:a:0", "-ar", "48000", "-c:a", "pcm_s16le", str(out_path),
         ],
         check=True,

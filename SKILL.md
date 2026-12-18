@@ -16,8 +16,9 @@ description: 小F数字人（Flow 数字人口播制作师）。当用户点名�
    - 浏览器：Ego Lite（`ego-browser`，优先复用已有 TaskSpace，不反复新建重复窗口）
    - Flow 模式：Agent **Standard（标准）** 模式 + **Omni 1.2 Flash**（**永久禁用 `veo_3_1_lite` / `veo-lite`**）
    - 画面策略：16:9 横屏，固定机位；**每段独立使用同一张原始高清照片作为唯一首帧（Frames to Video），尾帧自由**，绝不用上一条的末帧接力
-   - 表演与包装：手势自然克制、位于胸口以下、按重点词设计；原片默认不加字幕、贴纸、转场和背景音乐
-   - 高清路线：先做 720p 预览验过接缝与口型，确认后再由 AI 操作 Flow **官方 1080p 高清重塑**，严禁用本地放大冒充官方高清
+   - 表演与包装：表情随语气自然变化（保留有戏点段落的自然神态与微笑，绝不一刀切禁微笑），整体动作幅度小、频率疏、不来回侧歪头；手势自然克制、位于胸口以下、普通句可留空由模型自然发挥；**动作说明严禁出现中文引号词**；原片默认不加字幕、贴纸、转场和背景音乐
+   - 分批隔离：单次 Flow 对话最多提交 **4–5 段**；超过 5 段的长视频或需要补拍时，在同项目内**新开干净对话并重新附上同一张原始底图**，避免长对话上下文干扰
+   - 高清路线：先做 720p 预览验过接缝、画面杂字与口型（`identify` 生成逐段抽帧图；`align` / `render` 对同期声拟合最大残差 `> 180ms` 或空锚点未评估段标红预警），确认后再由 AI 操作 Flow **官方 1080p 高清重塑**，严禁用本地放大冒充官方高清
    - 音画对齐：保留整条完整统一干声（不切碎拉伸人声）+ 保留原片每一帧原生画面（**关闭光流插帧**），用 `scipy.optimize.lsq_linear` 求解平滑 VFR 展示时间戳（允许局部速度 0.90–1.12 倍）
    - 最终交付：同时交付 `normal.mp4`（原速）与 `fast.mp4`（默认 **1.2 倍速**，视频流 `setts` 无损拷贝 + 音频 `atempo=1.2` 保调）
 3. **费用、登录与素材边界**：
@@ -66,7 +67,7 @@ python3 "<SKILL_DIR>/scripts/flow.py" doctor
    - **A. 用户已有完整录音**：转为 48 kHz 单/双声道 PCM WAV 保存为 `<WORK_DIR>/voice.wav`。
    - **B. 用户提供声音样本 + 文案，且已配置 Seed Audio 1.5**：先向用户报明模型与计费说明并获确认，再用 `scripts/seed_audio_tts.py` 一次性生成完整统一干声 `<WORK_DIR>/voice.wav`，听/核稿确认无错读、漏句、截尾后再往下走。
    - **C. 尚未配置配音服务**：引导用户自录一遍完整干声，或按 [新手配置与安装指南](references/onboarding.md) 配置 `ARK_API_KEY`。
-4. **定稿分段**：按语义将定稿整理为 `<WORK_DIR>/lines.txt`（一段一行，去掉编号和动作说明，每段约 7–13 秒最稳，确保与完整录音逐字一致）。
+4. **定稿分段**：按完整语义与自然换气将定稿整理为 `<WORK_DIR>/lines.txt`（一段一行，去掉编号和动作说明，确保与完整录音逐字一致）。**按文案弹性定秒数，绝不固定死每段秒数**；软建议单段尽量 ≤ 50 汉字（约 7–11 秒），遇到超长列举句或同镜前后复述同一句短语时，优先在自然停顿处拆成两镜（`plan` 会自动给出非阻塞提醒）。
 
 ### 第 2 步：分析母带、分段并设计自然手势
 
@@ -75,8 +76,8 @@ python3 "<SKILL_DIR>/scripts/flow.py" doctor
    python3 "<SKILL_DIR>/scripts/flow.py" plan "<WORK_DIR>" --whisper
    ```
    （如用户希望手动微调段间切点，可用 `--cuts t1 t2 ... --force` 精调。）
-2. **按每段文案语义定制自然手势**：把具体、克制的手势描述写入 `plan.json` 中每段的 `gesture` 字段（例：普通句用自然眼神和轻点头；重点词处单手在胸口以下轻摊掌、轻示意或打两个小节拍后自然放下；避免每句重复挥手），同时核对 `recommended_flow_sec`（单段录音时长 + 0.8~1.2 秒向上取整）。
-3. 重新生成可提交的完整拍摄指令：
+2. **按每段文案语义设计自然神态与手势**：仅在真正需要引导的段落把简洁描述写入 `plan.json` 对应段的 `gesture` 字段（例：有戏点的反转句可写自然思索与微笑，重点句可写胸口以下轻摊掌后放下；普通平述句留空由模型顺着台词自然发挥即可，不必强塞动作）。**硬规：`gesture` 中严禁出现任何中文/英文引号词**，全段仅保留 `台词：“...”` 唯一一对引号，防止 Flow 把提示词里的引号词误渲染成画面文字。同时核对 `recommended_flow_sec`（单段录音时长 + 0.8 秒向上取整，动态跟随文案）。
+3. 重新生成可提交的完整/分批拍摄指令（超过 5 段会自动拆出 `flow_prompt_batch1.txt`、`flow_prompt_batch2.txt`...；定向补拍可用 `--shots 3 5`）：
    ```bash
    python3 "<SKILL_DIR>/scripts/flow.py" prompt "<WORK_DIR>"
    ```
@@ -88,8 +89,8 @@ python3 "<SKILL_DIR>/scripts/flow.py" doctor
 1. 先运行 `ego-browser skill` 获取当前版本 API 指南，再检查 `~/.config/flow-talking-head/config.json` 是否有用户指定的 Ego Profile 偏好（无则使用通用默认流程，绝不硬编码他人账号）。
 2. 通过 `ego-browser nodejs` 调用 `listTaskSpaces()` **优先复用已有窗口/空间**，打开或复用 `https://flow.google.com/`。
 3. **开工前核验**：检查登录状态（未登录或遇验证码则 `handOff()` 给用户）、确认当前 Google 账号、确认进入/新建目标项目、核对积分余额、确认选择 **Standard（标准）** 模式与 **Omni 1.2 Flash**（严禁 `veo_3_1_lite`）。
-4. 上传唯一的原始高清照片 `<WORK_DIR>/photo.png`，填入 `<WORK_DIR>/flow_prompt.txt`。
-5. **费用与参数门禁**：向用户展示当前账号、模型、段数、每段时长及预计积分/费用，**获得确认后再提交生成**。
+4. 上传唯一的原始高清照片 `<WORK_DIR>/photo.png`，按批填入 `<WORK_DIR>/flow_prompt.txt`（≤ 5 段）或 `flow_prompt_batch1.txt` / `batch2.txt`（> 5 段时每批在同项目**新开干净对话并重新附上同一张原图**；补拍同样新开干净对话）。
+5. **费用与参数门禁**：向用户展示当前账号、模型、批次数、段数、每段时长及预计积分/费用，**获得确认后再提交生成**，并记录每段对应的对话与素材卡片位置（用于后续官方 1080p 精准定位）。
 6. 等待所有段落生成完成，将全部 720p 原片下载到 `<WORK_DIR>/raw/` 目录（保留原始文件名）。本阶段浏览器操作完成后，如暂时不再操作，调用 `task.finish({ keep: [page.label] })` 保留窗口与页面。
 
 ### 第 4 步：Whisper 自动认领原片顺序与初检
@@ -101,9 +102,9 @@ python3 "<SKILL_DIR>/scripts/flow.py" identify "<WORK_DIR>" "<WORK_DIR>/raw/"*.m
 ```
 
 核对输出：
-- 检查每段相似度、实听转写与目标台词是否一致，有无错读、漏字、末字截断；
-- 抽看画面有无脸部变形、手指畸形、背景漂移或静止冻结；
-- 若某段不合格，明确标出具体段号，经用户确认后单独补拍该段。
+- 检查每段相似度、近分候选提示、实听转写与目标台词是否一致，有无错读、漏字、末字截断（每段仅传 1 个已选版本；未加 `--apply` 时仅生成预览报告，不会覆写 `clips_asr.json`）；
+- 打开自动生成的 `identify_clips_sheet.jpg`（逐段 4 帧抽帧拼图），核查有无画面杂字、脸部变形、手指畸形、背景漂移或静止冻结；
+- 若某段不合格，明确标出具体段号，经用户确认后在同项目新开干净对话用 `flow.py prompt <WORK_DIR> --shots <段号>` 单独补拍该段（`align` 按文件 SHA-256 自动失效被替换段的旧缓存）。
 
 ### 第 5 步：自动计算音画锚点并求解平滑 VFR 时间映射
 
@@ -111,9 +112,9 @@ python3 "<SKILL_DIR>/scripts/flow.py" identify "<WORK_DIR>" "<WORK_DIR>/raw/"*.m
 python3 "<SKILL_DIR>/scripts/flow.py" align "<WORK_DIR>"
 ```
 
-脚本会结合 `faster-whisper` 词级时间戳与 10ms RMS 语音段起止边缘，自动计算每段 `first` / `stop`、整片 `lead` / `tail` 及多组 `anchors_sec`，并用 `scipy.optimize.lsq_linear` 在 `[0.90, 1.12]` 倍速约束内求解平滑展示时间曲线。
+脚本会结合 `faster-whisper` 词级时间戳与 10ms RMS 语音段起止边缘，自动计算每段 `first` / `stop`、整片 `lead` / `tail` 及多组 `anchors_sec`，用 `scipy.optimize.lsq_linear` 在 `[0.90, 1.12]` 倍速约束内求解平滑展示时间曲线，并在确认的末字后静音窗口内轻微优选睁眼自然闭口帧减少切镜跳动。
 
-- 检查每段输出的速度区间与残差（毫秒）；如某段残差偏大或切点需微调，可直接微调 `plan.json` 中的 `first` / `stop` / `anchors_sec` 后重跑。
+- 检查每段输出的同期声拟合残差（毫秒）与有效锚点数：凡**最大残差超过 180ms** 或**有效锚点为 0（未评估）**的段落会被标红预警并写入 `check.json`；720p 预览允许照常渲染供人工复看，可微调 `plan.json` 中的 `first` / `stop` / `anchors_sec` 或单段补拍后再重跑。
 
 ### 第 6 步：渲染 720p 预览并验收（官方 1080p 付费前门禁）
 
@@ -126,12 +127,12 @@ python3 "<SKILL_DIR>/scripts/flow.py" render "<WORK_DIR>" --out "<WORK_DIR>/prev
 - `check.json`（技术检验、音频零延迟相关性、接缝秒数 `cuts_normal` / `cuts_fast`）
 - `qa_scene.jpg`、`qa_joins.jpg`、`qa_end.jpg`（全片总览、接缝前后逐帧对照、结尾收口抽帧）
 
-向用户汇报预览结果与接缝时间，**请用户确认口型、手势和接缝满意后，再进入官方 1080p 高清重塑**（避免白花高清积分）。
+向用户汇报预览结果、`residual_warnings`（若有 >180ms 或未评估段必须逐段提醒）与接缝时间，**请用户确认口型、手势、无杂字和接缝满意后，再进入官方 1080p 高清重塑**（避免白花高清积分）。若某高残差段经用户看样确认可接受，需在 `plan.json` 中显式登记 `hd_override_shots`（附理由）或渲染时传 `--allow-high-residual`。
 
 ### 第 7 步：AI 操作 Ego 浏览器执行 Flow 官方 1080p 高清重塑
 
 按 [Ego 浏览器与 Google Flow 操作规范](references/ego-flow-workflow.md) 的高清重塑章节执行：
-1. 在原 Flow 项目中逐条打开确认通过的 720p 原片，查看官方 **1080p 高清重塑 / Upscale** 入口及积分报价。
+1. 在原 Flow 项目中按已记录的对话/素材映射逐条定位确认通过的 720p 原片（跨批与补拍分别在各自对话中定位，绝不凭位置猜），查看官方 **1080p 高清重塑 / Upscale** 入口及积分报价。
 2. **向用户报清总条数与总积分并获确认后**，逐条触发官方 1080p 重塑，等待完成并下载到本地，按已认领顺序保存副本为 `<WORK_DIR>/01-hd.mp4` .. `<WORK_DIR>/0N-hd.mp4`。
 3. 浏览器收尾必须 `task.finish({ keep: [page.label] })` 保留窗口。
 

@@ -95,7 +95,7 @@ python3 scripts/flow.py demo ../flow-practice
 
 ## 隐私、授权与费用说明
 
-- **零个人信息仓库**：本仓库不包含任何个人账号、Cookie、密钥、真人示例、模型权重或成片。个人偏好可放在仓库外的 `~/.config/flow-talking-head/config.json`，API Key 仅通过环境变量读取。
+- **零个人信息仓库**：本仓库不包含任何个人账号、Cookie、密钥、真人示例、模型权重或成片。个人偏好可放在仓库外的 `~/.config/flow-talking-head/config.json`，Seed Audio API Key 通过环境变量 `ARK_API_KEY` 或该本机配置指向的仓外私密文件读取。
 - **显式确认扣费**：Google Flow 生成、官方 1080p 重塑以及可选的 Seed Audio 1.5 均可能产生费用或积分消耗；Skill 规范要求每次发起前报明数量与报价并获本人确认。
 - **肖像与声音合规**：请确保所用人物照片和参考声音拥有合法授权；成片技术检查通过后，仍需人工戴耳机复看嘴型、手势与接缝，且不会自动发布。
 
