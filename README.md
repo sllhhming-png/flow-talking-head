@@ -1,4 +1,4 @@
-# Flow 数字人口播制作师（`flow-talking-head`）
+# 小F数字人 · Flow 数字人口播制作师（`flow-talking-head`）
 
 一个面向 AI Agent（Codex / Antigravity / Claude Code / OpenCode 等）的**端到端数字人口播制作 Skill**。
 
@@ -37,9 +37,9 @@ git clone --depth 1 "https://github.com/sllhhming-png/flow-talking-head.git" "$H
 
 （若你的客户端读取 `~/.codex/skills/`，可额外创建一个软链：`ln -s "$HOME/.agents/skills/flow-talking-head" "$HOME/.codex/skills/flow-talking-head"`。）
 
-安装完成后新开一个对话，发下面这句话即可触发欢迎引导与环境体检：
+安装完成后新开一个对话，直接点名 **「小F数字人」**（或 `$flow-talking-head`）即可触发，不易与其他数字人技能混淆：
 
-> 用 flow-talking-head 介绍你能做什么，先帮我检查环境。
+> 小F数字人，先介绍你能做什么，帮我检查一下本机环境。
 
 ---
 
@@ -80,9 +80,9 @@ python3 scripts/flow.py demo ../flow-practice
 
 ### 2. 制作真实数字人口播
 
-直接对助手说：
+直接对助手点名 **「小F数字人」**：
 
-> 用 Flow 数字人口播制作师，帮我用这张照片和这篇文案做一条高清口播视频。
+> 小F数字人，帮我用这张照片和这篇文案做一条高清口播视频。
 
 助手会自动完成：
 1. 体检环境并检查照片/文案/声音三要素；

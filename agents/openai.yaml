@@ -1,4 +1,4 @@
 interface:
-  display_name: "Flow 数字人口播制作师"
-  short_description: "通过 Ego 浏览器自动操作 Google Flow，从照片、文案和声音端到端制作高清 1080p 1.2 倍速数字人口播成片"
-  default_prompt: "请用 $flow-talking-head 介绍你能做什么，先检查我的本机环境，再告诉我下一步怎么开始。"
+  display_name: "小F数字人 · Flow 数字人口播制作师"
+  short_description: "点名「小F数字人」触发：通过 Ego 浏览器自动操作 Google Flow，从照片、文案和声音端到端制作高清 1080p 1.2 倍速数字人口播成片"
+  default_prompt: "小F数字人，先介绍你能做什么，检查我的本机环境，再告诉我下一步怎么开始。"
