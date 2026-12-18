@@ -1,0 +1,11 @@
+*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/SKILL.md
+!/agents/
+!/agents/openai.yaml
+!/scripts/
+!/scripts/flow.py
+!/references/
+!/references/guide.md

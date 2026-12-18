@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flow 数字人口播"
+  short_description: "用授权照片和完整录音准备 Flow 分镜，核对原片并合成同步口播"
+  default_prompt: "请用 $flow-talking-head 介绍操作步骤，先检查环境，带我做一次免费本地练习。"
