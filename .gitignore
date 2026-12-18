@@ -7,5 +7,8 @@
 !/agents/openai.yaml
 !/scripts/
 !/scripts/flow.py
+!/scripts/seed_audio_tts.py
 !/references/
-!/references/guide.md
+!/references/onboarding.md
+!/references/ego-flow-workflow.md
+!/references/production-guide.md
